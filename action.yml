@@ -134,12 +134,18 @@ runs:
           fi
         done <<< "$existing_assets"
 
+    - name: Mark success
+      id: mark_success
+      if: ${{ !cancelled() && contains(steps.*.outcome, 'success') && !contains(steps.*.outcome, 'failure') && !contains(steps.*.outcome, 'cancelled') }}
+      shell: bash
+      run: echo "ok=1" >> "$GITHUB_OUTPUT"
+
     - name: Set status
       id: status
       if: ${{ always() }}
       shell: bash
       run: |
-        if [ "${{ !cancelled() && contains(steps.*.outcome, 'success') && !contains(steps.*.outcome, 'failure') && !contains(steps.*.outcome, 'cancelled') }}" = "true" ]; then
+        if [ "${{ steps.mark_success.outputs.ok }}" = "1" ]; then
           echo "status=1" >> "$GITHUB_OUTPUT"
         else
           echo "status=0" >> "$GITHUB_OUTPUT"
