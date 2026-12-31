@@ -1,0 +1,146 @@
+name: 'release-upload-zip'
+inputs:
+  zip_path:
+    required: true
+  release_tag:
+    required: true
+  github_token:
+    required: true
+  repository:
+    required: false
+    default: ''
+  split_size:
+    required: false
+    default: '1900M'
+  create_release:
+    required: false
+    default: 'true'
+outputs:
+  status:
+    description: "1=success, 0=failure"
+    value: ${{ steps.status.outputs.status }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check zip file exists
+      id: check_file
+      if: ${{ !cancelled() }}
+      shell: bash
+      env:
+        ZIP_PATH: ${{ inputs.zip_path }}
+        SPLIT_SIZE: ${{ inputs.split_size }}
+      run: |
+        set -euo pipefail
+        if [ ! -f "$ZIP_PATH" ]; then
+          echo "::error::File not found: $ZIP_PATH"
+          exit 1
+        fi
+        if [ ! -s "$ZIP_PATH" ]; then
+          echo "::error::File is empty: $ZIP_PATH"
+          exit 1
+        fi
+        split_bytes=$(numfmt --from=iec "$SPLIT_SIZE")
+        if [ "$split_bytes" -le 0 ] || [ "$split_bytes" -gt 2147483648 ]; then
+          echo "::error::Invalid split_size '$SPLIT_SIZE' (must be > 0 and <= 2G)"
+          exit 1
+        fi
+
+    - name: Ensure release exists
+      id: ensure_release
+      if: ${{ !cancelled() && !contains(steps.*.outcome, 'failure') && !contains(steps.*.outcome, 'cancelled') }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        RELEASE_TAG: ${{ inputs.release_tag }}
+        REPO: ${{ inputs.repository || github.repository }}
+        CREATE_RELEASE: ${{ inputs.create_release }}
+      run: |
+        set -euo pipefail
+        if ! gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1; then
+          if [ "$CREATE_RELEASE" != "true" ]; then
+            echo "::error::Release not found: $RELEASE_TAG"
+            exit 1
+          fi
+          create_args=(release create "$RELEASE_TAG" -R "$REPO" --title "$RELEASE_TAG" --notes "")
+          if [ "$REPO" = "${GITHUB_REPOSITORY:-}" ] && [ -n "${GITHUB_SHA:-}" ]; then
+            create_args+=(--target "$GITHUB_SHA")
+          fi
+          if ! gh "${create_args[@]}"; then
+            gh release view "$RELEASE_TAG" -R "$REPO" >/dev/null 2>&1 || exit 1
+          fi
+        fi
+
+    - name: Upload zip to release
+      id: upload
+      if: ${{ !cancelled() && !contains(steps.*.outcome, 'failure') && !contains(steps.*.outcome, 'cancelled') }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        ZIP_PATH: ${{ inputs.zip_path }}
+        RELEASE_TAG: ${{ inputs.release_tag }}
+        REPO: ${{ inputs.repository || github.repository }}
+        SPLIT_SIZE: ${{ inputs.split_size }}
+      run: |
+        set -euo pipefail
+        export LC_ALL=C
+        retry() {
+          local attempt
+          for attempt in 1 2 3; do
+            if "$@"; then
+              return 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep $((attempt * 3))
+            fi
+          done
+          return 1
+        }
+        zip_name=$(basename "$ZIP_PATH")
+        file_size=$(stat -c%s "$ZIP_PATH")
+        split_bytes=$(numfmt --from=iec "$SPLIT_SIZE")
+        tmp_dir=""
+        trap 'if [ -n "$tmp_dir" ]; then rm -rf "$tmp_dir"; fi' EXIT
+        uploaded=()
+        if [ "$file_size" -gt "$split_bytes" ]; then
+          shopt -s nullglob
+          tmp_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/release-upload-XXXXXX")
+          split -b "$SPLIT_SIZE" -d -a 3 "$ZIP_PATH" "${tmp_dir}/${zip_name}.part-"
+          parts=("${tmp_dir}/${zip_name}.part-"*)
+          if [ "${#parts[@]}" -eq 0 ]; then
+            echo "::error::Failed to split file: $ZIP_PATH"
+            exit 1
+          fi
+          for part in "${parts[@]}"; do
+            retry gh release upload "$RELEASE_TAG" "$part" -R "$REPO" --clobber
+            uploaded+=("$(basename "$part")")
+          done
+        else
+          retry gh release upload "$RELEASE_TAG" "$ZIP_PATH" -R "$REPO" --clobber
+          uploaded+=("$zip_name")
+        fi
+        existing_assets=$(gh release view "$RELEASE_TAG" -R "$REPO" --json assets | jq -r --arg name "$zip_name" '.assets[].name | select(. == $name or startswith($name + ".part-"))')
+        while IFS= read -r asset; do
+          [ -z "$asset" ] && continue
+          keep=0
+          for u in "${uploaded[@]}"; do
+            if [ "$asset" = "$u" ]; then
+              keep=1
+              break
+            fi
+          done
+          if [ "$keep" -eq 0 ]; then
+            retry gh release delete-asset "$RELEASE_TAG" "$asset" -R "$REPO" -y
+          fi
+        done <<< "$existing_assets"
+
+    - name: Set status
+      id: status
+      if: ${{ always() }}
+      shell: bash
+      run: |
+        if [ "${{ !cancelled() && contains(steps.*.outcome, 'success') && !contains(steps.*.outcome, 'failure') && !contains(steps.*.outcome, 'cancelled') }}" = "true" ]; then
+          echo "status=1" >> "$GITHUB_OUTPUT"
+        else
+          echo "status=0" >> "$GITHUB_OUTPUT"
+        fi
